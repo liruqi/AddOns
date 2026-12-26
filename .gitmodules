@@ -9,7 +9,7 @@
 	url = https://github.com/Otari98/Atlas
 [submodule "AtlasLoot"]
 	path = AtlasLoot
-	url = https://github.com/Otari98/AtlasLoot
+	url = https://github.com/liruqi/AtlasLoot
 [submodule "AtlasQuest"]
 	path = AtlasQuest
 	url = https://github.com/Otari98/AtlasQuest
