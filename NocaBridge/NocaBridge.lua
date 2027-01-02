@@ -12,11 +12,19 @@
              dump              立刻写一次快照
              off / on          暂停 / 恢复写快照
 
+    事件（events[]）还包括“战斗记录事件” clog（替代 farm.py 的战斗记录 OCR）：
+      监听 CHAT_MSG_COMBAT_* / CHAT_MSG_SPELL_* 等 1.12 战斗记录事件 + 目标血量归零，统一发
+      {"e":"clog","k":"hurt|hit|miss|death","s":"原始一行文字"}
+        hurt  怪物击中你 / 你受到伤害（含怪的法术/DoT、摔落溺水等自伤）→ 被攻击
+        hit   你击中怪物造成伤害（近战/法术/DoT/伤害盾反弹）→ 自己输出
+        miss  你或怪的攻击被闪躲/招架/格挡/未命中/抵抗/免疫 → 不算战斗，只算“技能打到怪”的关联记录
+        death 目标怪死亡（CHAT_MSG_COMBAT_HOSTILE_DEATH / 目标血量归零 / 死亡文字）→ 之前战斗的目标已死
+
     快照字段见 README「NocaBridge 插件与桥接协议」章节。Lua 5.0（1.12 客户端）语法：不用 #、不用 string.match。
 ]]
 
 local ADDON      = "NocaBridge"
-local VERSION    = "1.0.0"
+local VERSION    = "1.1.0"
 local STATE_FILE = "noca_state.json"   -- CustomData/noca_state.json
 local STATE_SW   = "noca_state"        -- Imports/noca_state.txt（ExportFile 自动补 .txt）
 local CMD_FILE   = "noca_cmd.txt"      -- CustomData/noca_cmd.txt
@@ -143,6 +151,136 @@ local function unit_guid(unit)
     if ok and type(v) == "string" and v ~= "" then return v end
   end
   return nil
+end
+
+-- ---------------- 战斗记录事件（替代 farm.py 的战斗记录 OCR） ----------------
+-- 1.12 客户端把战斗记录（聊天框“战斗记录”tab 里的每一行）以 CHAT_MSG_* 事件形式发给注册的插件帧，
+-- 与当前显示哪个聊天 tab 无关、没有 OCR 延迟，事件名本身就带方向（谁打谁）：
+--   CHAT_MSG_COMBAT_SELF_HITS             你近战/白字击中怪（也含摔落/溺水/营火等自伤）→ hit / hurt
+--   CHAT_MSG_COMBAT_SELF_MISSES           你近战未命中/被闪躲/招架/格挡 → miss
+--   CHAT_MSG_COMBAT_CREATURE_VS_SELF_HITS 怪近战击中你 → hurt
+--   CHAT_MSG_COMBAT_CREATURE_VS_SELF_MISSES 怪没打中你（你闪躲/招架/格挡）→ miss
+--   CHAT_MSG_SPELL_SELF_DAMAGE            你的伤害法术：命中 → hit；被抵抗/未命中/闪躲 → miss
+--   CHAT_MSG_SPELL_CREATURE_VS_SELF_DAMAGE 怪的伤害法术打你：命中 → hurt；被抵抗/闪躲 → miss
+--   CHAT_MSG_SPELL_PERIODIC_SELF_DAMAGE   你身上的 DoT 跳伤害（也含 “你被缴械了” 等 debuff 提示）→ 有“伤害”才 hurt
+--   CHAT_MSG_SPELL_PERIODIC_CREATURE_DAMAGE 怪身上的 DoT 跳伤害（你的月火等）→ 有“伤害”才 hit
+--   CHAT_MSG_SPELL_DAMAGESHIELDS_ON_SELF  荆棘术等伤害盾反伤 → hit
+--   CHAT_MSG_COMBAT_HOSTILE_DEATH         附近敌对目标死亡（"X dies."）→ death
+--   CHAT_MSG_COMBAT_MISC_INFO             仅当文字是死亡提示时 → death（其它是声望等噪声，忽略）
+-- 另外 UNIT_HEALTH("target") 看到目标血量归零 / UnitIsDead("target") 也补一条 death（不依赖聊天文字）。
+-- 发出的事件统一为 e="clog"，k=hurt|hit|miss|death，s=原始文字（仅日志展示，Python 只按 k 分类）。
+local CLOG_MIN_GAP = 0.05           -- 同一种 clog 事件最短间隔（同帧多段伤害合并成一条，避免刷满事件队列）
+local last_clog_ts = {}
+
+local CLOG_MISS_CN  = { "闪躲", "躲闪", "躲开", "招架", "格挡", "未命中", "没有击中", "抵抗", "免疫" }
+local CLOG_MISS_EN  = { "miss", "dodge", "parry", "block", "resist", "evade", "immune" }
+local CLOG_DEATH_CN = { "死亡", "死了", "死掉", "杀死", "击杀" }
+local CLOG_DEATH_EN = { " dies", " died", "slain", "killed", "slays" }
+local CLOG_SELFHURT_CN = { "你受到", "你承受", "对你造成" }
+local CLOG_SELFHURT_EN = { "you suffer", "you take" }
+
+local function has_word(text, words)
+  local n = table.getn(words)
+  for i = 1, n do
+    if string.find(text, words[i]) then return true end
+  end
+  return false
+end
+
+local function is_miss_text(text, low)
+  return has_word(text, CLOG_MISS_CN) or has_word(low, CLOG_MISS_EN)
+end
+
+local function is_death_text(text, low)
+  return has_word(text, CLOG_DEATH_CN) or has_word(low, CLOG_DEATH_EN)
+end
+
+local function is_dmg_text(text, low)
+  -- DoT 跳伤害 / 自伤类：必须带“伤害/damage/suffer”才算；带“受到”但没“伤害”的是“受到XX效果的影响” debuff 提示
+  return (string.find(text, "伤害") ~= nil) or (string.find(text, "承受") ~= nil)
+    or (string.find(low, "damage") ~= nil) or (string.find(low, "suffer") ~= nil)
+end
+
+local function emit_clog(kind, text)
+  local now = GetTime()
+  if (now - (last_clog_ts[kind] or 0)) < CLOG_MIN_GAP then return end
+  last_clog_ts[kind] = now
+  emit("clog", '"k":' .. jstr(kind) .. ',"s":' .. jstr(text or ""))
+end
+
+local function on_combat_chat(kind, text)
+  text = tostring(text or "")
+  local low = string.lower(text)
+  if kind == "hit_self" then
+    -- CHAT_MSG_COMBAT_SELF_HITS 也可能是摔落/溺水/营火自伤（"你受到X点伤害" / "You suffer..."）
+    if has_word(text, CLOG_SELFHURT_CN) or has_word(low, CLOG_SELFHURT_EN) then
+      emit_clog("hurt", text)
+    else
+      emit_clog("hit", text)
+    end
+  elseif kind == "miss_self" then
+    emit_clog("miss", text)
+  elseif kind == "hurt_self" then
+    emit_clog("hurt", text)
+  elseif kind == "spell_self" then
+    if is_miss_text(text, low) then emit_clog("miss", text) else emit_clog("hit", text) end
+  elseif kind == "spell_creature" then
+    if is_miss_text(text, low) then emit_clog("miss", text) else emit_clog("hurt", text) end
+  elseif kind == "periodic_self" then
+    if is_dmg_text(text, low) then emit_clog("hurt", text) end
+  elseif kind == "periodic_creature" then
+    if is_dmg_text(text, low) then emit_clog("hit", text) end
+  elseif kind == "ds_self" then
+    emit_clog("hit", text)
+  elseif kind == "hostile_death" then
+    emit_clog("death", text)
+  elseif kind == "misc_info" then
+    if is_death_text(text, low) then emit_clog("death", text) end
+  end
+end
+
+local CHAT_LOG_EVENTS = {
+  CHAT_MSG_COMBAT_SELF_HITS = "hit_self",
+  CHAT_MSG_COMBAT_SELF_MISSES = "miss_self",
+  CHAT_MSG_COMBAT_CREATURE_VS_SELF_HITS = "hurt_self",
+  CHAT_MSG_COMBAT_CREATURE_VS_SELF_MISSES = "miss_self",
+  CHAT_MSG_SPELL_SELF_DAMAGE = "spell_self",
+  CHAT_MSG_SPELL_CREATURE_VS_SELF_DAMAGE = "spell_creature",
+  CHAT_MSG_SPELL_PERIODIC_SELF_DAMAGE = "periodic_self",
+  CHAT_MSG_SPELL_PERIODIC_CREATURE_DAMAGE = "periodic_creature",
+  CHAT_MSG_SPELL_DAMAGESHIELDS_ON_SELF = "ds_self",
+  CHAT_MSG_COMBAT_HOSTILE_DEATH = "hostile_death",
+  CHAT_MSG_COMBAT_MISC_INFO = "misc_info",
+}
+local CLOG_CHAT_EVENT_LIST = {
+  "CHAT_MSG_COMBAT_SELF_HITS",
+  "CHAT_MSG_COMBAT_SELF_MISSES",
+  "CHAT_MSG_COMBAT_CREATURE_VS_SELF_HITS",
+  "CHAT_MSG_COMBAT_CREATURE_VS_SELF_MISSES",
+  "CHAT_MSG_SPELL_SELF_DAMAGE",
+  "CHAT_MSG_SPELL_CREATURE_VS_SELF_DAMAGE",
+  "CHAT_MSG_SPELL_PERIODIC_SELF_DAMAGE",
+  "CHAT_MSG_SPELL_PERIODIC_CREATURE_DAMAGE",
+  "CHAT_MSG_SPELL_DAMAGESHIELDS_ON_SELF",
+  "CHAT_MSG_COMBAT_HOSTILE_DEATH",
+  "CHAT_MSG_COMBAT_MISC_INFO",
+}
+
+local last_dead_guid = nil
+
+local function check_target_dead()
+  if not started then return end
+  if not UnitExists("target") then return end
+  local dead = (flag(UnitIsDead("target")) == 1)
+  if not dead then
+    local ok, hp = pcall(UnitHealth, "target")
+    if ok and type(hp) == "number" and hp <= 0 then dead = true end
+  end
+  if not dead then return end
+  local g = unit_guid("target") or UnitName("target") or "?"
+  if g == last_dead_guid then return end
+  last_dead_guid = g
+  emit_clog("death", UnitName("target") or "")
 end
 
 -- ---------------- 取状态 ----------------
@@ -515,8 +653,14 @@ end
 local function on_event()
   local ev = event or ""
   local a1 = arg1
+  local chat_kind = CHAT_LOG_EVENTS[ev]
+  if chat_kind then
+    if enabled and started then on_combat_chat(chat_kind, a1) end
+    return
+  end
   if ev == "PLAYER_ENTERING_WORLD" then
     last_mapzone_ts = 0
+    last_dead_guid = nil
     start()
     emit("zone_changed", '"zone":' .. jstr((GetRealZoneText and GetRealZoneText()) or (GetZoneText and GetZoneText()) or ""))
   elseif ev == "PLAYER_REGEN_DISABLED" then
@@ -544,6 +688,8 @@ local function on_event()
         end
       end
       prev_hp = hp
+    elseif a1 == "target" then
+      check_target_dead()
     end
   elseif ev == "PLAYER_DEAD" then
     if prev_dead ~= 1 then
@@ -584,6 +730,10 @@ reg("ZONE_CHANGED")
 reg("ZONE_CHANGED_NEW_AREA")
 reg("ZONE_CHANGED_INDOORS")
 reg("UPDATE_SHAPESHIFT_FORM")
+-- 战斗记录（替代 farm.py 的战斗记录 OCR；未知事件 pcall 会忽略，不影响其它功能）
+for i = 1, table.getn(CLOG_CHAT_EVENT_LIST) do
+  reg(CLOG_CHAT_EVENT_LIST[i])
+end
 frame:SetScript("OnEvent", on_event)
 frame:SetScript("OnUpdate", on_update)
 
