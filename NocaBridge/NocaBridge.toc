@@ -1,0 +1,10 @@
+## Interface: 11200
+## Title: NocaBridge
+## Title-zhCN: |CFF33AAFF[辅助]|R NocaBridge 状态桥
+## Notes: Writes live game state (combat/target/distance/mount/coords/buffs) to CustomData/noca_state.json for external scripts; reads optional CustomData/noca_cmd.txt.
+## Notes-zhCN: 把实时游戏状态（战斗/目标/距离/坐骑/坐标/buff）写到 CustomData/noca_state.json 供 farm.py、questrun.py 读取；并轮询 CustomData/noca_cmd.txt 接收反向命令。
+## Author: liruqi
+## Version: 1.0.0
+## X-Repple: 辅助
+
+NocaBridge.lua
